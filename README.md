@@ -244,7 +244,7 @@ To contribute or run tests locally:
 
 ## 🪪 License
 
-MIT
+[MIT LICENSE](https://github.com/open-webui/mcpo/blob/main/LICENSE)
 
 ## 🤝 Contributing
 
