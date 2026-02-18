@@ -1,10 +1,12 @@
+import logging
 import json
 import traceback
 from typing import Any, Dict, ForwardRef, List, Optional, Type, Union
-import logging
+
+from anyio import ClosedResourceError
 from fastapi import HTTPException, Request
 
-from mcp import ClientSession, types
+from mcp import types
 from mcp.types import (
     CallToolResult,
     PARSE_ERROR,
@@ -93,6 +95,7 @@ def _process_schema_property(
     prop_name: str,
     is_required: bool,
     schema_defs: Optional[Dict] = None,
+    root_properties: Optional[Dict] = None,
 ) -> tuple[Union[Type, List, ForwardRef, Any], FieldInfo]:
     """
     Recursively processes a schema property to determine its Python type hint
@@ -105,21 +108,53 @@ def _process_schema_property(
     if "$ref" in prop_schema:
         ref = prop_schema["$ref"]
         if ref.startswith("#/properties/"):
-            # Remove common prefix in pathes.
+            # Handle $ref to properties (e.g., "#/properties/event_time_start")
             prefix_path = model_name_prefix.split("_form_model_")[-1]
             ref_path = ref.split("#/properties/")[-1]
-            # Translate $ref path to model_name_prefix style.
-            ref_path = ref_path.replace("/properties/", "_model_")
-            ref_path = ref_path.replace("/items", "_item")
+            # Translate $ref path to model_name_prefix style for circular reference check
+            ref_path_normalized = ref_path.replace("/properties/", "_model_")
+            ref_path_normalized = ref_path_normalized.replace("/items", "_item")
             # If $ref path is a prefix substring of model_name_prefix path,
             # there exists a circular reference.
-            # The loop should be broke with a return to avoid exception.
-            if prefix_path.startswith(ref_path):
-                # TODO: Find the exact type hint for the $ref.
+            if prefix_path.startswith(ref_path_normalized):
                 return Any, Field(default=None, description="")
-        ref = ref.split("/")[-1]
-        assert ref in schema_defs, "Custom field not found"
-        prop_schema = schema_defs[ref]
+            # Resolve the reference from root_properties
+            if root_properties:
+                # Parse the path segments (e.g., "event_time_start" or "nested/properties/field")
+                path_segments = ref_path.split("/")
+                resolved_schema = root_properties
+                for segment in path_segments:
+                    if segment == "properties" and isinstance(resolved_schema, dict):
+                        resolved_schema = resolved_schema.get("properties", {})
+                    elif isinstance(resolved_schema, dict):
+                        resolved_schema = resolved_schema.get(segment)
+                    else:
+                        resolved_schema = None
+                        break
+                if resolved_schema and isinstance(resolved_schema, dict):
+                    # Merge any additional properties from the original prop_schema (like description)
+                    merged_schema = dict(resolved_schema)
+                    for key in prop_schema:
+                        if key != "$ref":
+                            merged_schema[key] = prop_schema[key]
+                    prop_schema = merged_schema
+                else:
+                    return Any, Field(default=None, description=prop_schema.get("description", ""))
+            else:
+                return Any, Field(default=None, description=prop_schema.get("description", ""))
+        elif ref.startswith("#/$defs/") or ref.startswith("#/definitions/"):
+            ref_name = ref.split("/")[-1]
+            if schema_defs and ref_name in schema_defs:
+                prop_schema = schema_defs[ref_name]
+            else:
+                return Any, Field(default=None, description=prop_schema.get("description", ""))
+        else:
+            # Handle other $ref formats (just take the last segment)
+            ref_name = ref.split("/")[-1]
+            if schema_defs and ref_name in schema_defs:
+                prop_schema = schema_defs[ref_name]
+            else:
+                return Any, Field(default=None, description=prop_schema.get("description", ""))
 
     prop_type = prop_schema.get("type")
     prop_desc = prop_schema.get("description", "")
@@ -139,6 +174,7 @@ def _process_schema_property(
                 f"choice_{i}",
                 False,
                 schema_defs=schema_defs,
+                root_properties=root_properties,
             )
             type_hints.append(type_hint)
         return Union[tuple(type_hints)], pydantic_field
@@ -158,6 +194,7 @@ def _process_schema_property(
                 prop_name,
                 False,
                 schema_defs=schema_defs,
+                root_properties=root_properties,
             )
             type_hints.append(type_hint)
 
@@ -185,6 +222,7 @@ def _process_schema_property(
                 name,
                 is_nested_required,
                 schema_defs,
+                root_properties=root_properties,
             )
 
             if name_needs_alias(name):
@@ -223,6 +261,7 @@ def _process_schema_property(
             "item",
             False,  # Items aren't required at this level,
             schema_defs,
+            root_properties=root_properties,
         )
         list_type_hint = List[item_type_hint]
         return list_type_hint, pydantic_field
@@ -255,6 +294,7 @@ def get_model_fields(form_model_name, properties, required_fields, schema_defs=N
             param_name,
             is_required,
             schema_defs,
+            root_properties=properties,
         )
 
         # Handle parameter names with leading underscores (e.g., __top, __filter) which Pydantic v2 does not allow
@@ -275,12 +315,50 @@ def get_model_fields(form_model_name, properties, required_fields, schema_defs=N
 
 
 def get_tool_handler(
-    session,
     endpoint_name,
     form_model_fields,
     response_model_fields=None,
     client_header_forwarding_config=None,
 ):
+    async def call_tool_with_reconnect(
+        request: Request, arguments: Dict[str, Any]
+    ) -> CallToolResult:
+        session_manager = getattr(request.app.state, "session_manager", None)
+
+        async def _invoke(session):
+            return await session.call_tool(endpoint_name, arguments=arguments)
+
+        if session_manager:
+            try:
+                session, _ = await session_manager.ensure_initialized()
+            except ClosedResourceError:
+                logger.warning(
+                    "Session closed while initializing '%s'; attempting reconnect",
+                    endpoint_name,
+                )
+                session, _ = await session_manager.reconnect()
+            request.app.state.session = session
+
+            try:
+                return await _invoke(session)
+            except ClosedResourceError:
+                logger.warning(
+                    "Session closed during call to '%s'; attempting reconnect",
+                    endpoint_name,
+                )
+                session, _ = await session_manager.reconnect()
+                request.app.state.session = session
+                return await _invoke(session)
+
+        session = getattr(request.app.state, "session", None)
+        if not session:
+            raise HTTPException(
+                status_code=500,
+                detail={"message": "MCP session is not available"},
+            )
+
+        return await _invoke(session)
+
     if form_model_fields:
         FormModel = create_model(f"{endpoint_name}_form_model", **form_model_fields)
         ResponseModel = (
@@ -289,149 +367,121 @@ def get_tool_handler(
             else Any
         )
 
-        def make_endpoint_func(
-            endpoint_name: str, FormModel, session: ClientSession
-        ):  # Parameterized endpoint
-            async def tool(
-                form_data: FormModel, request: Request
-            ) -> Union[ResponseModel, Any]:
-                args = form_data.model_dump(exclude_none=True, by_alias=True)
+        async def tool(
+            form_data: FormModel, request: Request
+        ) -> Union[ResponseModel, Any]:
+            args = form_data.model_dump(exclude_none=True, by_alias=True)
 
-                # Process headers for forwarding if configured
-                forwarded_headers = {}
-                if (
-                    client_header_forwarding_config
-                    and client_header_forwarding_config.get("enabled", False)
-                ):
-                    forwarded_headers = process_headers_for_server(
-                        request, client_header_forwarding_config
-                    )
+            forwarded_headers = {}
+            if (
+                client_header_forwarding_config
+                and client_header_forwarding_config.get("enabled", False)
+            ):
+                forwarded_headers = process_headers_for_server(
+                    request, client_header_forwarding_config
+                )
 
-                # Add headers to _meta if any headers are being forwarded
-                meta = {}
-                if forwarded_headers:
-                    meta["headers"] = forwarded_headers
+            meta = {}
+            if forwarded_headers:
+                meta["headers"] = forwarded_headers
 
-                logger.info(f"Calling endpoint: {endpoint_name}, with args: {args}")
-                try:
-                    result = await session.call_tool(endpoint_name, arguments=args)
+            logger.info(f"Calling endpoint: {endpoint_name}, with args: {args}")
+            try:
+                result = await call_tool_with_reconnect(request, args)
 
-                    if result.isError:
-                        error_message = "Unknown tool execution error"
-                        error_data = None  # Initialize error_data
-                        if result.content:
-                            if isinstance(result.content[0], types.TextContent):
-                                error_message = result.content[0].text
-                        detail = {"message": error_message}
-                        if error_data is not None:
-                            detail["data"] = error_data
-                        raise HTTPException(
-                            status_code=500,
-                            detail=detail,
-                        )
+                if result.isError:
+                    error_message = "Unknown tool execution error"
+                    error_data = None
+                    if result.content and isinstance(
+                        result.content[0], types.TextContent
+                    ):
+                        error_message = result.content[0].text
+                    detail = {"message": error_message}
+                    if error_data is not None:
+                        detail["data"] = error_data
+                    raise HTTPException(status_code=500, detail=detail)
 
-                    response_data = process_tool_response(result)
-                    final_response = (
-                        response_data[0] if len(response_data) == 1 else response_data
-                    )
-                    return final_response
+                response_data = process_tool_response(result)
+                final_response = (
+                    response_data[0] if len(response_data) == 1 else response_data
+                )
+                return final_response
 
-                except McpError as e:
-                    logger.info(
-                        f"MCP Error calling {endpoint_name}: {traceback.format_exc()}"
-                    )
-                    status_code = MCP_ERROR_TO_HTTP_STATUS.get(e.error.code, 500)
-                    raise HTTPException(
-                        status_code=status_code,
-                        detail=(
-                            {"message": e.error.message, "data": e.error.data}
-                            if e.error.data is not None
-                            else {"message": e.error.message}
-                        ),
-                    )
-                except Exception as e:
-                    logger.info(
-                        f"Unexpected error calling {endpoint_name}: {traceback.format_exc()}"
-                    )
-                    raise HTTPException(
-                        status_code=500,
-                        detail={"message": "Unexpected error", "error": str(e)},
-                    )
+            except McpError as e:
+                logger.info(
+                    f"MCP Error calling {endpoint_name}: {traceback.format_exc()}"
+                )
+                status_code = MCP_ERROR_TO_HTTP_STATUS.get(e.error.code, 500)
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=(
+                        {"message": e.error.message, "data": e.error.data}
+                        if e.error.data is not None
+                        else {"message": e.error.message}
+                    ),
+                )
+            except Exception as e:
+                logger.info(
+                    f"Unexpected error calling {endpoint_name}: {traceback.format_exc()}"
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail={"message": "Unexpected error", "error": str(e)},
+                )
 
-            return tool
+        return tool
 
-        tool_handler = make_endpoint_func(endpoint_name, FormModel, session)
-    else:
+    async def tool(request: Request):
+        forwarded_headers = {}
+        if (
+            client_header_forwarding_config
+            and client_header_forwarding_config.get("enabled", False)
+        ):
+            forwarded_headers = process_headers_for_server(
+                request, client_header_forwarding_config
+            )
 
-        def make_endpoint_func_no_args(
-            endpoint_name: str, session: ClientSession
-        ):  # Parameterless endpoint
-            async def tool(
-                request: Request,
-            ):  # No parameters but need request for headers
-                # Process headers for forwarding if configured
-                forwarded_headers = {}
-                if (
-                    client_header_forwarding_config
-                    and client_header_forwarding_config.get("enabled", False)
-                ):
-                    forwarded_headers = process_headers_for_server(
-                        request, client_header_forwarding_config
-                    )
+        meta = {}
+        if forwarded_headers:
+            meta["headers"] = forwarded_headers
 
-                # Add headers to _meta if any headers are being forwarded
-                meta = {}
-                if forwarded_headers:
-                    meta["headers"] = forwarded_headers
+        logger.info(f"Calling endpoint: {endpoint_name}, with no args")
+        try:
+            result = await call_tool_with_reconnect(request, {})
 
-                logger.info(f"Calling endpoint: {endpoint_name}, with no args")
-                try:
-                    result = await session.call_tool(
-                        endpoint_name, arguments={}
-                    )  # Empty dict
+            if result.isError:
+                error_message = "Unknown tool execution error"
+                if result.content and isinstance(result.content[0], types.TextContent):
+                    error_message = result.content[0].text
+                detail = {"message": error_message}
+                raise HTTPException(status_code=500, detail=detail)
 
-                    if result.isError:
-                        error_message = "Unknown tool execution error"
-                        if result.content:
-                            if isinstance(result.content[0], types.TextContent):
-                                error_message = result.content[0].text
-                        detail = {"message": error_message}
-                        raise HTTPException(
-                            status_code=500,
-                            detail=detail,
-                        )
+            response_data = process_tool_response(result)
+            final_response = (
+                response_data[0] if len(response_data) == 1 else response_data
+            )
+            return final_response
 
-                    response_data = process_tool_response(result)
-                    final_response = (
-                        response_data[0] if len(response_data) == 1 else response_data
-                    )
-                    return final_response
+        except McpError as e:
+            logger.info(
+                f"MCP Error calling {endpoint_name}: {traceback.format_exc()}"
+            )
+            status_code = MCP_ERROR_TO_HTTP_STATUS.get(e.error.code, 500)
+            raise HTTPException(
+                status_code=status_code,
+                detail=(
+                    {"message": e.error.message, "data": e.error.data}
+                    if e.error.data is not None
+                    else {"message": e.error.message}
+                ),
+            )
+        except Exception as e:
+            logger.info(
+                f"Unexpected error calling {endpoint_name}: {traceback.format_exc()}"
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={"message": "Unexpected error", "error": str(e)},
+            )
 
-                except McpError as e:
-                    logger.info(
-                        f"MCP Error calling {endpoint_name}: {traceback.format_exc()}"
-                    )
-                    status_code = MCP_ERROR_TO_HTTP_STATUS.get(e.error.code, 500)
-                    # Propagate the error received from MCP as an HTTP exception
-                    raise HTTPException(
-                        status_code=status_code,
-                        detail=(
-                            {"message": e.error.message, "data": e.error.data}
-                            if e.error.data is not None
-                            else {"message": e.error.message}
-                        ),
-                    )
-                except Exception as e:
-                    logger.info(
-                        f"Unexpected error calling {endpoint_name}: {traceback.format_exc()}"
-                    )
-                    raise HTTPException(
-                        status_code=500,
-                        detail={"message": "Unexpected error", "error": str(e)},
-                    )
-
-            return tool
-
-        tool_handler = make_endpoint_func_no_args(endpoint_name, session)
-
-    return tool_handler
+    return tool
